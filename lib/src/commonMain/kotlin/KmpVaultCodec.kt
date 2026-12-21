@@ -1,11 +1,13 @@
 package dev.brahmkshatriya.kmpstorage
 
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
@@ -66,12 +68,14 @@ internal class FileBackedKmpKeyValueStore(
     }
 
     private suspend fun persistLocked(updated: Map<String, String>) {
-        if (updated.isEmpty()) {
-            files.delete(KmpStorageArea.Persistent, relativePath)
-        } else {
-            files.writeBytes(KmpStorageArea.Persistent, relativePath, KmpVaultCodec.encodeKv(updated))
+        withContext(NonCancellable) {
+            if (updated.isEmpty()) {
+                files.delete(KmpStorageArea.Persistent, relativePath)
+            } else {
+                files.writeBytes(KmpStorageArea.Persistent, relativePath, KmpVaultCodec.encodeKv(updated))
+            }
+            state.value = updated.toMap()
         }
-        state.value = updated.toMap()
     }
 
     override suspend fun getString(key: String): String? = lock.withLock {
@@ -102,9 +106,11 @@ internal class FileBackedKmpKeyValueStore(
 
     override suspend fun clear() {
         lock.withLock {
-            loaded = true
-            files.delete(KmpStorageArea.Persistent, relativePath)
-            state.value = emptyMap()
+            withContext(NonCancellable) {
+                files.delete(KmpStorageArea.Persistent, relativePath)
+                loaded = true
+                state.value = emptyMap()
+            }
         }
     }
 

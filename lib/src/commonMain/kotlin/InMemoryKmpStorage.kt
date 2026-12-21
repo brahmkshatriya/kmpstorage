@@ -2,28 +2,62 @@ package dev.brahmkshatriya.kmpstorage
 
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+internal data class StorageMutationEvent(
+    val area: KmpStorageArea,
+    val path: String? = null,
+    val clearedPrefix: String? = null,
+)
+
+internal fun StorageMutationEvent.toDirectoryChangeOrNull(
+    targetArea: KmpStorageArea,
+    cleanDir: String,
+): KmpDirectoryChange? {
+    if (area != targetArea) return null
+    val dirPrefix = if (cleanDir.isEmpty()) "" else "$cleanDir/"
+    val changedPath = path
+    if (changedPath != null) {
+        if (changedPath == cleanDir) return KmpDirectoryChange(directory = cleanDir, entryName = null)
+        if (!changedPath.startsWith(dirPrefix)) return null
+        val relative = changedPath.removePrefix(dirPrefix)
+        val entry = relative.substringBefore('/').takeIf { it.isNotEmpty() }
+        return KmpDirectoryChange(directory = cleanDir, entryName = entry)
+    }
+    val cleared = clearedPrefix ?: return null
+    val overlaps = cleared.isEmpty() || dirPrefix.startsWith(cleared) || cleared.startsWith(dirPrefix)
+    return if (overlaps) KmpDirectoryChange(directory = cleanDir, entryName = null) else null
+}
 
 /** In-memory [KmpFileStorage] implementation intended for tests and ephemeral hosts. */
 public class InMemoryKmpFileStorage private constructor(
     private val prefix: String,
     private val lock: Mutex,
     private val entries: MutableMap<Pair<KmpStorageArea, String>, ByteArray>,
+    private val mutations: MutableSharedFlow<StorageMutationEvent>,
 ) : KmpFileStorage {
     public constructor() : this(
         prefix = "",
         lock = Mutex(),
         entries = linkedMapOf(),
+        mutations = MutableSharedFlow(
+            extraBufferCapacity = 64,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        ),
     )
 
     internal fun scoped(namespace: String): InMemoryKmpFileStorage = InMemoryKmpFileStorage(
         prefix = KmpStoragePaths.joinRelative(prefix, KmpStoragePaths.sanitizeNamespace(namespace), allowEmpty = false),
         lock = lock,
         entries = entries,
+        mutations = mutations,
     )
 
     override suspend fun readBytes(area: KmpStorageArea, path: String): ByteArray? {
@@ -32,13 +66,15 @@ public class InMemoryKmpFileStorage private constructor(
     }
 
     override suspend fun writeBytes(area: KmpStorageArea, path: String, bytes: ByteArray) {
-        val key = area to KmpStoragePaths.joinRelative(prefix, path)
+        val clean = KmpStoragePaths.joinRelative(prefix, path)
+        val key = area to clean
         lock.withLock { entries[key] = bytes.copyOf() }
+        mutations.tryEmit(StorageMutationEvent(area = area, path = clean))
     }
 
     override suspend fun delete(area: KmpStorageArea, path: String): Boolean {
         val clean = KmpStoragePaths.joinRelative(prefix, path)
-        return lock.withLock {
+        val removed = lock.withLock {
             if (entries.remove(area to clean) != null) {
                 return@withLock true
             }
@@ -47,6 +83,10 @@ public class InMemoryKmpFileStorage private constructor(
             toRemove.forEach { entries.remove(it) }
             toRemove.isNotEmpty()
         }
+        if (removed) {
+            mutations.tryEmit(StorageMutationEvent(area = area, path = clean))
+        }
+        return removed
     }
 
     override suspend fun exists(area: KmpStorageArea, path: String): Boolean {
@@ -75,12 +115,21 @@ public class InMemoryKmpFileStorage private constructor(
 
     override suspend fun clear(area: KmpStorageArea) {
         val dirPrefix = if (prefix.isEmpty()) "" else "$prefix/"
-        lock.withLock {
+        val removedAny = lock.withLock {
             val toRemove = entries.keys.filter {
                 it.first == area && (dirPrefix.isEmpty() || it.second.startsWith(dirPrefix))
             }
             toRemove.forEach { entries.remove(it) }
+            toRemove.isNotEmpty()
         }
+        if (removedAny) {
+            mutations.tryEmit(StorageMutationEvent(area = area, clearedPrefix = dirPrefix))
+        }
+    }
+
+    override fun observeChanges(area: KmpStorageArea, dir: String): Flow<KmpDirectoryChange> {
+        val cleanDir = KmpStoragePaths.joinRelative(prefix, dir, allowEmpty = true)
+        return mutations.mapNotNull { it.toDirectoryChangeOrNull(area, cleanDir) }
     }
 }
 

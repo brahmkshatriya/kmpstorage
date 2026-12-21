@@ -62,11 +62,19 @@ val entries = storage.files.list(KmpStorageArea.Persistent, "profile")
 storage.files.clear(KmpStorageArea.Cache)
 ```
 
-Use `scopedFiles(namespace)` to give individual features or plugins their own isolated file sandbox:
+Use `scopedFiles(namespace)` to give individual features or plugins their own isolated file sandbox, and `observeChanges(...)` / `observeDirectoryChanges(...)` to react to OS-driven filesystem updates without polling:
 
 ```kotlin
 val pluginFiles = storage.scopedFiles("plugins/soundcloud")
 pluginFiles.writeBytes(KmpStorageArea.Cache, "cover.jpg", bytes)
+
+pluginFiles.observeChanges(KmpStorageArea.Persistent).collect { change ->
+    println("Changed: ${change.directory}/${change.entryName}")
+}
+
+observeDirectoryChanges(listOf("/usr/lib/myapp/plugins", storage.dirs.dataDir)).collect { change ->
+    println("Directory updated: ${change.directory}")
+}
 ```
 
 ### Observable key-value preferences
@@ -116,14 +124,14 @@ val storage = InMemoryKmpStorage("test-app")
 
 ## Platform support
 
-| Platform | Targets | Directories (`KmpAppDirs`) | Files & KV | Secret vault (`KmpSecureVault`) |
-| --- | --- | --- | --- | --- |
-| Android | API 24+ | `filesDir`, `cacheDir`, `noBackupFilesDir` | Local filesystem | AES-256-GCM key in `AndroidKeyStore` |
-| Apple | `macosArm64`, `iosArm64`, `iosSimulatorArm64` | `Application Support`, `Caches`, `Preferences`, `NSTemporaryDirectory` | Local filesystem | Apple Keychain (`kSecAttrAccessibleAfterFirstUnlock`) |
-| Windows | `mingwX64` | `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%` | Local filesystem | Windows DPAPI (per-user, non-interactive) |
-| Linux | `linuxX64`, `linuxArm64` | XDG (`XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `TMPDIR`) | Local filesystem | Secret Service (`libsecret`) when available; falls back to `0600` AES-256-GCM encrypted file |
-| JVM | Linux, Windows, macOS | OS-standard (XDG / AppData / Library) | Local filesystem | Bundled Linux x64/ARM64 `libsecret` bridge when available; falls back to `0600` AES-256-GCM encrypted file |
-| Browser | `js`, `wasmJs` | Relative OPFS prefixes (`data`, `cache`, `tmp`, `config`) | OPFS with IndexedDB fallback | IndexedDB encrypted with Web Crypto AES-GCM using a non-extractable `CryptoKey` |
+| Platform | Targets | Directories (`KmpAppDirs`) | Files & KV | Directory watching | Secret vault (`KmpSecureVault`) |
+| --- | --- | --- | --- | --- | --- |
+| Android | API 24+ | `filesDir`, `cacheDir`, `noBackupFilesDir` | Local filesystem | `FileObserver` | AES-256-GCM key in `AndroidKeyStore` |
+| Apple | `macosArm64`, `iosArm64`, `iosSimulatorArm64` | `Application Support`, `Caches`, `Preferences`, `NSTemporaryDirectory` | Local filesystem | `kqueue` (`EVFILT_VNODE`) | Apple Keychain (`kSecAttrAccessibleAfterFirstUnlock`) |
+| Windows | `mingwX64` | `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%` | Local filesystem | `FindFirstChangeNotificationW` | Windows DPAPI (per-user, non-interactive) |
+| Linux | `linuxX64`, `linuxArm64` | XDG (`XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `TMPDIR`) | Local filesystem | `inotify` + `poll` | Secret Service (`libsecret`) when available; falls back to `0600` AES-256-GCM encrypted file |
+| JVM | Linux, Windows, macOS | OS-standard (XDG / AppData / Library) | Local filesystem | `java.nio.file.WatchService` | Bundled Linux x64/ARM64 `libsecret` bridge when available; falls back to `0600` AES-256-GCM encrypted file |
+| Browser | `js`, `wasmJs` | Relative OPFS prefixes (`data`, `cache`, `tmp`, `config`) | OPFS with IndexedDB fallback | In-process `KmpFileStorage` mutation events | IndexedDB encrypted with Web Crypto AES-GCM using a non-extractable `CryptoKey` |
 
 ### Platform notes
 

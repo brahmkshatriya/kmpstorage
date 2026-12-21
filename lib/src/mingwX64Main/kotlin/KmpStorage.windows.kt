@@ -1,7 +1,8 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.kmpstorage
 
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
@@ -43,7 +44,7 @@ private class WindowsDpapiVaultCipher(
         val inBlob = alloc<DATA_BLOB>()
         val entropyBlob = alloc<DATA_BLOB>()
         val outBlob = alloc<DATA_BLOB>()
-        val safeInput = if (plaintext.isEmpty()) ByteArray(1) else plaintext
+        val safeInput = plaintext.takeIf { it.isNotEmpty() } ?: ByteArray(1)
         safeInput.usePinned { inPin ->
             entropy.usePinned { entPin ->
                 inBlob.cbData = plaintext.size.toUInt()

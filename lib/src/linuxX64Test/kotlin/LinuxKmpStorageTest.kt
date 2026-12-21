@@ -1,12 +1,20 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.kmpstorage
 
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -19,6 +27,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class LinuxKmpStorageTest {
     @Test
@@ -102,5 +112,64 @@ class LinuxKmpStorageTest {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    @Test
+    fun observesExistingAndNewlyCreatedDirectoriesViaInotify() = runBlocking {
+        val tmpBase = getenv("TMPDIR")?.toKString()?.takeIf { it.isNotBlank() } ?: "/tmp"
+        val root = "${tmpBase.trimEnd('/')}/kmpstorage-linux-watch-test-${getpid()}"
+        val existingDir = "$root/existing"
+        val futureDir = "$root/future/nested"
+        try {
+            SystemFileSystem.createDirectories(Path(existingDir), mustCreate = false)
+            val events = Channel<KmpDirectoryChange>(Channel.UNLIMITED)
+            val watchJob = launch(Dispatchers.IO) {
+                observeDirectoryChanges(listOf(existingDir, futureDir)).collect {
+                    events.trySend(it)
+                }
+            }
+            try {
+                delay(150.milliseconds)
+
+                SystemFileSystem.sink(Path("$existingDir/sample.ewasm"), append = false).buffered().use {
+                    it.write("hello".encodeToByteArray())
+                }
+                val created = events.awaitDirectoryChange {
+                    it.directory == existingDir && it.entryName == "sample.ewasm"
+                }
+                assertEquals("sample.ewasm", created.entryName)
+
+                SystemFileSystem.createDirectories(Path(futureDir), mustCreate = false)
+                val materialized = events.awaitDirectoryChange {
+                    it.directory == futureDir
+                }
+                assertEquals(futureDir, materialized.directory)
+
+                SystemFileSystem.sink(Path("$futureDir/later.ewasm"), append = false).buffered().use {
+                    it.write("world".encodeToByteArray())
+                }
+                val laterEvent = events.awaitDirectoryChange {
+                    it.directory == futureDir && it.entryName == "later.ewasm"
+                }
+                assertEquals("later.ewasm", laterEvent.entryName)
+            } finally {
+                watchJob.cancel()
+            }
+        } finally {
+            platform.posix.system("rm -rf \"$root\"")
+        }
+    }
+
+    private suspend fun Channel<KmpDirectoryChange>.awaitDirectoryChange(
+        predicate: (KmpDirectoryChange) -> Boolean,
+    ): KmpDirectoryChange = withTimeout(5.seconds) {
+        var match: KmpDirectoryChange? = null
+        while (match == null) {
+            val event = receive()
+            if (predicate(event)) {
+                match = event
+            }
+        }
+        match
     }
 }

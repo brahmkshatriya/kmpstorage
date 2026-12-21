@@ -1,5 +1,6 @@
 package dev.brahmkshatriya.kmpstorage
 
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -70,5 +71,21 @@ class KmpStorageCommonTest {
         storage.vault.clearScope("ext:sc")
         assertNull(storage.vault.get("ext:sc", "oauth"))
         assertEquals("other-token", storage.vault.get("ext:yt", "oauth"))
+    }
+
+    @Test
+    fun inMemoryFileStorageEmitsDirectoryChanges() = runTest {
+        val storage = InMemoryKmpStorage("watch-test")
+        val ext = storage.scopedFiles("packages")
+
+        val created = async { ext.observeChanges(KmpStorageArea.Persistent).first() }
+        testScheduler.runCurrent()
+        ext.writeText(KmpStorageArea.Persistent, "demo.ewasm", "payload")
+        assertEquals("demo.ewasm", created.await().entryName)
+
+        val deleted = async { ext.observeChanges(KmpStorageArea.Persistent).first() }
+        testScheduler.runCurrent()
+        assertTrue(ext.delete(KmpStorageArea.Persistent, "demo.ewasm"))
+        assertEquals("demo.ewasm", deleted.await().entryName)
     }
 }

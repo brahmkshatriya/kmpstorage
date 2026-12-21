@@ -2,12 +2,54 @@ package dev.brahmkshatriya.kmpstorage
 
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readByteArray
+
+internal const val KMP_STORAGE_TEMP_FILE_PREFIX: String = ".kmpstorage.tmp."
+
+internal fun normalizeWatchDirectoryPath(path: String): String? {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed == "/") return "/"
+    if (trimmed.length == 3 && trimmed[1] == ':' && (trimmed[2] == '\\' || trimmed[2] == '/')) {
+        return trimmed
+    }
+    val stripped = trimmed.trimEnd('/', '\\')
+    return stripped.ifEmpty { "/" }
+}
+
+internal fun isExistingDirectory(path: String): Boolean {
+    val fsPath = try {
+        Path(path)
+    } catch (_: Throwable) {
+        return false
+    }
+    return SystemFileSystem.metadataOrNull(fsPath)?.isDirectory == true
+}
+
+internal fun nearestExistingDirectory(path: String): String? {
+    var current = normalizeWatchDirectoryPath(path) ?: return null
+    while (true) {
+        if (isExistingDirectory(current)) return current
+        if (current == "/") return null
+        if (current.length == 3 && current[1] == ':' && (current[2] == '\\' || current[2] == '/')) {
+            return null
+        }
+        val lastSlash = maxOf(current.lastIndexOf('/'), current.lastIndexOf('\\'))
+        if (lastSlash < 0) return null
+        if (lastSlash == 0) return if (isExistingDirectory("/")) "/" else null
+        if (lastSlash == 2 && current[1] == ':') {
+            val root = current.substring(0, 3)
+            return if (isExistingDirectory(root)) root else null
+        }
+        current = current.substring(0, lastSlash)
+    }
+}
 
 internal class FileSystemKmpFileStorage(
     private val dirs: KmpAppDirs,
@@ -37,7 +79,7 @@ internal class FileSystemKmpFileStorage(
             val target = resolvePath(area, path)
             val parent = target.parent ?: Path(dirs.dirFor(area))
             SystemFileSystem.createDirectories(parent, mustCreate = false)
-            val tmp = Path(parent, ".kmpstorage.tmp.${target.name}")
+            val tmp = Path(parent, "$KMP_STORAGE_TEMP_FILE_PREFIX${target.name}")
             try {
                 SystemFileSystem.sink(tmp, append = false).buffered().use { it.write(bytes) }
                 SystemFileSystem.atomicMove(tmp, target)
@@ -67,7 +109,7 @@ internal class FileSystemKmpFileStorage(
         if (!metadata.isDirectory) return@withLock emptyList()
         SystemFileSystem.list(targetDir)
             .map { it.name }
-            .filter { !it.startsWith(".kmpstorage.tmp.") }
+            .filter { !it.startsWith(KMP_STORAGE_TEMP_FILE_PREFIX) }
             .sorted()
     }
 
@@ -84,6 +126,11 @@ internal class FileSystemKmpFileStorage(
                 SystemFileSystem.delete(base, mustExist = false)
             }
         }
+    }
+
+    override fun observeChanges(area: KmpStorageArea, dir: String): Flow<KmpDirectoryChange> {
+        val targetDir = resolvePath(area, dir, allowEmpty = true)
+        return observeDirectoryChanges(targetDir.toString())
     }
 
     private fun deleteRecursively(path: Path): Boolean {

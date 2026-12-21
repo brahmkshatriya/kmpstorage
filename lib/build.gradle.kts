@@ -183,6 +183,7 @@ val jvmLibsecretBridge = jvmHostArch.flatMap { arch ->
 }
 
 val compileJvmLibsecretBridge = tasks.register<CompileJvmLibsecretTask>("compileJvmLibsecretBridge") {
+    description = "Compiles the host Linux libsecret JNI bridge for JVM."
     linuxHost.set(isLinuxHost)
     compiler.set(jvmCc)
     javaHomePath.set(jvmHomeDir)
@@ -208,6 +209,7 @@ tasks.named<org.gradle.language.jvm.tasks.ProcessResources>("jvmProcessResources
 }
 
 val javadocJar = tasks.register<Jar>("javadocJar") {
+    description = "Packages a stub Javadoc JAR from README.md for Maven publishing."
     archiveClassifier.set("javadoc")
     from(rootProject.file("README.md"))
 }

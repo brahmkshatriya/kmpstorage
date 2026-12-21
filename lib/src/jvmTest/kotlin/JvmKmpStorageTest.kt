@@ -1,7 +1,13 @@
 package dev.brahmkshatriya.kmpstorage
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
@@ -11,6 +17,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class JvmKmpStorageTest {
     @Test
@@ -102,5 +110,58 @@ class JvmKmpStorageTest {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    @Test
+    fun observesExistingAndNewlyCreatedDirectoriesWithoutPolling() = runBlocking {
+        val root = Files.createTempDirectory("kmpstorage-jvm-watch-test").toFile()
+        try {
+            val existingDir = File(root, "existing").apply { mkdirs() }
+            val futureDir = File(root, "future/nested")
+            val events = Channel<KmpDirectoryChange>(Channel.UNLIMITED)
+            val watchJob = launch(Dispatchers.IO) {
+                observeDirectoryChanges(listOf(existingDir.absolutePath, futureDir.absolutePath)).collect {
+                    events.trySend(it)
+                }
+            }
+            try {
+                delay(150.milliseconds)
+
+                File(existingDir, "sample.ewasm").writeText("hello")
+                val created = events.awaitDirectoryChange {
+                    it.directory == existingDir.absolutePath && it.entryName == "sample.ewasm"
+                }
+                assertEquals("sample.ewasm", created.entryName)
+
+                assertTrue(futureDir.mkdirs())
+                val materialized = events.awaitDirectoryChange {
+                    it.directory == futureDir.absolutePath
+                }
+                assertEquals(futureDir.absolutePath, materialized.directory)
+
+                File(futureDir, "later.ewasm").writeText("world")
+                val laterEvent = events.awaitDirectoryChange {
+                    it.directory == futureDir.absolutePath && it.entryName == "later.ewasm"
+                }
+                assertEquals("later.ewasm", laterEvent.entryName)
+            } finally {
+                watchJob.cancel()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private suspend fun Channel<KmpDirectoryChange>.awaitDirectoryChange(
+        predicate: (KmpDirectoryChange) -> Boolean,
+    ): KmpDirectoryChange = withTimeout(5.seconds) {
+        var match: KmpDirectoryChange? = null
+        while (match == null) {
+            val event = receive()
+            if (predicate(event)) {
+                match = event
+            }
+        }
+        match
     }
 }

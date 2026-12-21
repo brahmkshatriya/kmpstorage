@@ -2,8 +2,15 @@ package dev.brahmkshatriya.kmpstorage
 
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.io.encoding.Base64
 
 internal expect object WebStorageBridge {
@@ -35,36 +42,63 @@ private fun KmpStorageArea.areaKey(): String = when (this) {
 internal class WebKmpFileStorage(
     private val appId: String,
     private val prefix: String = "",
+    private val lock: Mutex = Mutex(),
+    private val mutations: MutableSharedFlow<StorageMutationEvent> = MutableSharedFlow(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    ),
 ) : KmpFileStorage {
-    override suspend fun readBytes(area: KmpStorageArea, path: String): ByteArray? {
+    override suspend fun readBytes(area: KmpStorageArea, path: String): ByteArray? = lock.withLock {
         val clean = KmpStoragePaths.joinRelative(prefix, path)
-        val encoded = WebStorageBridge.readFileBase64(appId, area.areaKey(), clean) ?: return null
-        return if (encoded.isEmpty()) ByteArray(0) else Base64.decode(encoded)
+        val encoded = WebStorageBridge.readFileBase64(appId, area.areaKey(), clean) ?: return@withLock null
+        if (encoded.isEmpty()) ByteArray(0) else Base64.decode(encoded)
     }
 
     override suspend fun writeBytes(area: KmpStorageArea, path: String, bytes: ByteArray) {
-        val clean = KmpStoragePaths.joinRelative(prefix, path)
-        val encoded = if (bytes.isEmpty()) "" else Base64.encode(bytes)
-        WebStorageBridge.writeFileBase64(appId, area.areaKey(), clean, encoded)
+        lock.withLock {
+            withContext(NonCancellable) {
+                val clean = KmpStoragePaths.joinRelative(prefix, path)
+                val encoded = if (bytes.isEmpty()) "" else Base64.encode(bytes)
+                WebStorageBridge.writeFileBase64(appId, area.areaKey(), clean, encoded)
+                mutations.tryEmit(StorageMutationEvent(area = area, path = clean))
+            }
+        }
     }
 
-    override suspend fun delete(area: KmpStorageArea, path: String): Boolean {
-        val clean = KmpStoragePaths.joinRelative(prefix, path)
-        return WebStorageBridge.deleteFile(appId, area.areaKey(), clean)
+    override suspend fun delete(area: KmpStorageArea, path: String): Boolean = lock.withLock {
+        withContext(NonCancellable) {
+            val clean = KmpStoragePaths.joinRelative(prefix, path)
+            val removed = WebStorageBridge.deleteFile(appId, area.areaKey(), clean)
+            if (removed) {
+                mutations.tryEmit(StorageMutationEvent(area = area, path = clean))
+            }
+            removed
+        }
     }
 
-    override suspend fun exists(area: KmpStorageArea, path: String): Boolean {
+    override suspend fun exists(area: KmpStorageArea, path: String): Boolean = lock.withLock {
         val clean = KmpStoragePaths.joinRelative(prefix, path)
-        return WebStorageBridge.existsFile(appId, area.areaKey(), clean)
+        WebStorageBridge.existsFile(appId, area.areaKey(), clean)
     }
 
-    override suspend fun list(area: KmpStorageArea, dir: String): List<String> {
+    override suspend fun list(area: KmpStorageArea, dir: String): List<String> = lock.withLock {
         val clean = KmpStoragePaths.joinRelative(prefix, dir, allowEmpty = true)
-        return WebStorageBridge.listFiles(appId, area.areaKey(), clean)
+        WebStorageBridge.listFiles(appId, area.areaKey(), clean)
     }
 
     override suspend fun clear(area: KmpStorageArea) {
-        WebStorageBridge.clearArea(appId, area.areaKey(), prefix)
+        lock.withLock {
+            withContext(NonCancellable) {
+                WebStorageBridge.clearArea(appId, area.areaKey(), prefix)
+                val dirPrefix = if (prefix.isEmpty()) "" else "$prefix/"
+                mutations.tryEmit(StorageMutationEvent(area = area, clearedPrefix = dirPrefix))
+            }
+        }
+    }
+
+    override fun observeChanges(area: KmpStorageArea, dir: String): Flow<KmpDirectoryChange> {
+        val cleanDir = KmpStoragePaths.joinRelative(prefix, dir, allowEmpty = true)
+        return mutations.mapNotNull { it.toDirectoryChangeOrNull(area, cleanDir) }
     }
 }
 
@@ -108,10 +142,12 @@ private class WebKmpSecureVault(
     }
 
     private suspend fun persistLocked(map: Map<String, Map<String, String>>) {
-        if (map.isEmpty()) {
-            proxy.delete(KmpStorageArea.Persistent, "credentials.enc")
-        } else {
-            proxy.writeBytes(KmpStorageArea.Persistent, "credentials.enc", KmpVaultCodec.encodeVault(map))
+        withContext(NonCancellable) {
+            if (map.isEmpty()) {
+                proxy.delete(KmpStorageArea.Persistent, "credentials.enc")
+            } else {
+                proxy.writeBytes(KmpStorageArea.Persistent, "credentials.enc", KmpVaultCodec.encodeVault(map))
+            }
         }
     }
 
@@ -121,30 +157,36 @@ private class WebKmpSecureVault(
 
     override suspend fun put(scope: String, key: String, value: String) {
         lock.withLock {
-            val data = loadMapLocked()
-            val scopeMap = data.getOrPut(scope) { linkedMapOf() }
-            if (scopeMap[key] == value) return
-            scopeMap[key] = value
-            persistLocked(data)
+            withContext(NonCancellable) {
+                val data = loadMapLocked()
+                val scopeMap = data.getOrPut(scope) { linkedMapOf() }
+                if (scopeMap[key] == value) return@withContext
+                scopeMap[key] = value
+                persistLocked(data)
+            }
         }
     }
 
     override suspend fun remove(scope: String, key: String): Boolean = lock.withLock {
-        val data = loadMapLocked()
-        val scopeMap = data[scope] ?: return false
-        val removed = scopeMap.remove(key) != null
-        if (removed) {
-            if (scopeMap.isEmpty()) data.remove(scope)
-            persistLocked(data)
+        withContext(NonCancellable) {
+            val data = loadMapLocked()
+            val scopeMap = data[scope] ?: return@withContext false
+            val removed = scopeMap.remove(key) != null
+            if (removed) {
+                if (scopeMap.isEmpty()) data.remove(scope)
+                persistLocked(data)
+            }
+            removed
         }
-        removed
     }
 
     override suspend fun clearScope(scope: String) {
         lock.withLock {
-            val data = loadMapLocked()
-            if (data.remove(scope) != null) {
-                persistLocked(data)
+            withContext(NonCancellable) {
+                val data = loadMapLocked()
+                if (data.remove(scope) != null) {
+                    persistLocked(data)
+                }
             }
         }
     }
@@ -164,14 +206,19 @@ internal class WebKmpStorage(
         configDir = "${this.appId}/config",
     )
 
-    override val files: KmpFileStorage = WebKmpFileStorage(this.appId, prefix = "files")
-    private val kvFiles: KmpFileStorage = WebKmpFileStorage(this.appId, prefix = "kv")
+    private val sharedLock = Mutex()
+    private val fileMutations = MutableSharedFlow<StorageMutationEvent>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val files: KmpFileStorage = WebKmpFileStorage(this.appId, prefix = "files", lock = sharedLock, mutations = fileMutations)
+    private val kvFiles: KmpFileStorage = WebKmpFileStorage(this.appId, prefix = "kv", lock = sharedLock)
     override val vault: KmpSecureVault = WebKmpSecureVault(this.appId)
     private val kvStores = AtomicReference<Map<String, FileBackedKmpKeyValueStore>>(emptyMap())
 
     override fun scopedFiles(namespace: String): KmpFileStorage {
         val clean = KmpStoragePaths.sanitizeNamespace(namespace)
-        return WebKmpFileStorage(appId, prefix = "files/$clean")
+        return WebKmpFileStorage(appId, prefix = "files/$clean", lock = sharedLock, mutations = fileMutations)
     }
 
     override fun keyValue(namespace: String): KmpKeyValueStore {
@@ -183,6 +230,9 @@ internal class WebKmpStorage(
 }
 
 public actual fun createPlatformKmpStorage(appId: String): KmpStorage = WebKmpStorage(appId)
+
+public actual fun observeDirectoryChanges(directories: Collection<String>): Flow<KmpDirectoryChange> =
+    emptyFlow()
 
 internal val WEB_STORAGE_JS_HELPER: String = """
 (() => {
@@ -222,8 +272,17 @@ internal val WEB_STORAGE_JS_HELPER: String = """
                 if (!db.objectStoreNames.contains("vault")) db.createObjectStore("vault");
                 if (!db.objectStoreNames.contains("keys")) db.createObjectStore("keys");
             };
-            req.onsuccess = () => resolve(req.result);
-            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+                const db = req.result;
+                db.onclose = () => {
+                    if (dbCache.get(dbName) === promise) dbCache.delete(dbName);
+                };
+                resolve(db);
+            };
+            req.onerror = () => {
+                if (dbCache.get(dbName) === promise) dbCache.delete(dbName);
+                reject(req.error);
+            };
         });
         dbCache.set(dbName, promise);
         return promise;

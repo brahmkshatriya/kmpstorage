@@ -1,11 +1,15 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.BetaInteropApi::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.kmpstorage
 
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.readBytes
+import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.sync.Mutex
@@ -25,11 +29,8 @@ import platform.Foundation.NSCachesDirectory
 import platform.Foundation.NSData
 import platform.Foundation.NSLibraryDirectory
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
-import platform.Foundation.NSString
 import platform.Foundation.NSTemporaryDirectory
-import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUserDomainMask
-import platform.Foundation.create
 import platform.Foundation.dataWithBytes
 import platform.Security.SecItemAdd
 import platform.Security.SecItemCopyMatching
@@ -97,7 +98,8 @@ private class AppleKeychainSecureVault(
                 if (status == errSecItemNotFound) return@withLock null
                 check(status == errSecSuccess) { "Keychain lookup failed with OSStatus $status" }
                 val data = result.value?.let { CFBridgingRelease(it) as? NSData } ?: return@withLock null
-                NSString.create(data = data, encoding = NSUTF8StringEncoding)?.toString()
+                val length = data.length.toInt()
+                if (length == 0) "" else data.bytes?.reinterpret<ByteVar>()?.readBytes(length)?.decodeToString()
             } finally {
                 svcRef?.let { CFRelease(it) }
                 accRef?.let { CFRelease(it) }
@@ -188,36 +190,43 @@ private class AppleKeychainSecureVault(
 
     override suspend fun clearScope(scope: String) {
         lock.withLock {
-            memScoped {
-                val query = CFDictionaryCreateMutable(
-                    null,
-                    5,
-                    kCFTypeDictionaryKeyCallBacks.ptr,
-                    kCFTypeDictionaryValueCallBacks.ptr,
-                ) ?: return@withLock
-                val svcRef: CFTypeRef? = CFBridgingRetain(service)
-                try {
-                    CFDictionaryAddValue(query, kSecClass, kSecClassGenericPassword)
-                    CFDictionaryAddValue(query, kSecAttrService, svcRef)
-                    CFDictionaryAddValue(query, kSecReturnAttributes, kCFBooleanTrue)
-                    CFDictionaryAddValue(query, kSecMatchLimit, kSecMatchLimitAll)
-                    val result = alloc<CFTypeRefVar>()
-                    val status = SecItemCopyMatching(query, result.ptr)
-                    if (status == errSecItemNotFound) return@withLock
-                    check(status == errSecSuccess) { "Keychain clearScope lookup failed with OSStatus $status" }
-                    val list = result.value?.let { CFBridgingRelease(it) as? List<*> } ?: return@withLock
-                    val prefix = "${scope.length}:$scope:"
-                    for (item in list) {
-                        val dict = item as? Map<*, *> ?: continue
-                        val acc = dict["acct"] as? String ?: continue
-                        if (acc.startsWith(prefix)) {
-                            deleteAccountLocked(acc)
-                        }
-                    }
-                } finally {
-                    svcRef?.let { CFRelease(it) }
-                    CFRelease(query)
-                }
+            clearScopeLocked(scope)
+        }
+    }
+
+    private fun clearScopeLocked(scope: String) {
+        memScoped {
+            val query = CFDictionaryCreateMutable(
+                null,
+                5,
+                kCFTypeDictionaryKeyCallBacks.ptr,
+                kCFTypeDictionaryValueCallBacks.ptr,
+            ) ?: return
+            val svcRef: CFTypeRef? = CFBridgingRetain(service)
+            try {
+                CFDictionaryAddValue(query, kSecClass, kSecClassGenericPassword)
+                CFDictionaryAddValue(query, kSecAttrService, svcRef)
+                CFDictionaryAddValue(query, kSecReturnAttributes, kCFBooleanTrue)
+                CFDictionaryAddValue(query, kSecMatchLimit, kSecMatchLimitAll)
+                val result = alloc<CFTypeRefVar>()
+                val status = SecItemCopyMatching(query, result.ptr)
+                if (status == errSecItemNotFound) return
+                check(status == errSecSuccess) { "Keychain clearScope lookup failed with OSStatus $status" }
+                val list = result.value?.let { CFBridgingRelease(it) as? List<*> } ?: return
+                deleteMatchingAccountsLocked(list, "${scope.length}:$scope:")
+            } finally {
+                svcRef?.let { CFRelease(it) }
+                CFRelease(query)
+            }
+        }
+    }
+
+    private fun deleteMatchingAccountsLocked(items: List<*>, prefix: String) {
+        for (item in items) {
+            val dict = item as? Map<*, *> ?: continue
+            val acc = dict["acct"] as? String ?: continue
+            if (acc.startsWith(prefix)) {
+                deleteAccountLocked(acc)
             }
         }
     }

@@ -2,6 +2,7 @@ package dev.brahmkshatriya.kmpstorage
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 
 /** Storage lifecycle bucket for [KmpFileStorage] and [KmpAppDirs]. */
@@ -26,6 +27,19 @@ public data class KmpAppDirs(
     }
 }
 
+/**
+ * Event emitted when an observed directory or one of its direct entries changes.
+ *
+ * @property directory Normalized target directory path that changed.
+ * @property entryName Relative name of the affected direct child entry inside [directory] when
+ * reported by the underlying watcher, or `null` when the change applies to [directory] itself
+ * or when the platform only signals directory-level updates.
+ */
+public data class KmpDirectoryChange(
+    public val directory: String,
+    public val entryName: String? = null,
+)
+
 /** Sandboxed area-based file storage. */
 public interface KmpFileStorage {
     public suspend fun readBytes(area: KmpStorageArea, path: String): ByteArray?
@@ -39,6 +53,16 @@ public interface KmpFileStorage {
     public suspend fun list(area: KmpStorageArea, dir: String = ""): List<String>
 
     public suspend fun clear(area: KmpStorageArea)
+
+    /**
+     * Observes changes inside [dir] within [area].
+     *
+     * File-system implementations emit OS-driven notifications (including external disk changes);
+     * in-memory and web implementations emit notifications for mutations performed through this
+     * storage instance.
+     */
+    public fun observeChanges(area: KmpStorageArea, dir: String = ""): Flow<KmpDirectoryChange> =
+        emptyFlow()
 
     public suspend fun readText(area: KmpStorageArea, path: String): String? =
         readBytes(area, path)?.decodeToString()
@@ -114,3 +138,18 @@ public interface KmpStorage {
 
 /** Creates the default platform-backed [KmpStorage] for [appId]. */
 public expect fun createPlatformKmpStorage(appId: String): KmpStorage
+
+/**
+ * Observes one or more filesystem [directories] for OS-driven changes without polling.
+ *
+ * If a target directory does not exist yet, its nearest existing ancestor is watched so creating
+ * the directory later emits a [KmpDirectoryChange] and automatically attaches a direct watch.
+ * Internal `kmpstorage` temporary atomic-write files (`.kmpstorage.tmp.*`) are filtered out.
+ *
+ * On platforms without an OS filesystem watcher (such as web targets), returns an empty [Flow].
+ */
+public expect fun observeDirectoryChanges(directories: Collection<String>): Flow<KmpDirectoryChange>
+
+/** Observes a single filesystem [directory] for OS-driven changes without polling. */
+public fun observeDirectoryChanges(directory: String): Flow<KmpDirectoryChange> =
+    observeDirectoryChanges(listOf(directory))

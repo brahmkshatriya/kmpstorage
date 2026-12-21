@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.kmpstorage
 
@@ -13,6 +13,7 @@ import dev.whyoleg.cryptography.algorithms.AES
 import dev.whyoleg.cryptography.random.CryptographyRandom
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointerVar
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
@@ -55,7 +56,10 @@ internal class LibSecretKmpSecureVault(
     private fun readAndFreeError(errVar: CPointerVar<ByteVar>): String {
         val ptr = errVar.value
         val msg = ptr?.toKString() ?: "libsecret operation failed"
-        if (ptr != null) kmpstorage_libsecret_free_string(ptr)
+        if (ptr != null) {
+            kmpstorage_libsecret_free_string(ptr)
+            errVar.value = null
+        }
         return msg
     }
 
