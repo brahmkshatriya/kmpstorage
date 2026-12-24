@@ -42,7 +42,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   bridges:
-    name: Build JVM libsecret bridge (${{ matrix.id }})
+    name: Build JVM native bridges (${{ matrix.id }})
     needs: prepare
     strategy:
       fail-fast: false
@@ -50,8 +50,16 @@ jobs:
         include:
           - id: linux-x86_64
             runner: ubuntu-24.04
+            has_libsecret: true
           - id: linux-aarch64
             runner: ubuntu-24.04-arm
+            has_libsecret: true
+          - id: macos-aarch64
+            runner: macos-15
+            has_libsecret: false
+          - id: windows-x86_64
+            runner: windows-2025
+            has_libsecret: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -62,16 +70,37 @@ jobs:
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v6
       - name: Install C compiler
+        if: matrix.has_libsecret
         run: |
           sudo apt-get update
           sudo apt-get install --yes build-essential
+      - uses: msys2/setup-msys2@v2
+        if: startsWith(matrix.id, 'windows-')
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Expose MinGW tools
+        if: startsWith(matrix.id, 'windows-')
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
       - name: Compile JVM libsecret bridge
+        if: matrix.has_libsecret
         shell: bash
         run: ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:compileJvmLibsecretBridge
+      - name: Compile JVM SQLite bridge
+        shell: bash
+        run: ./gradlew --no-daemon --stacktrace --no-configuration-cache :db:compileJvmSysSqliteBridge
       - uses: actions/upload-artifact@v4
+        if: matrix.has_libsecret
         with:
           name: kmpstorage-jvm-native-${{ matrix.id }}-${{ needs.prepare.outputs.version }}
           path: lib/build/generated/jvmNative/native/${{ matrix.id }}
+          if-no-files-found: error
+          retention-days: 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmpstorage-db-jvm-native-${{ matrix.id }}-${{ needs.prepare.outputs.version }}
+          path: db/build/generated/jvmNative/native/${{ matrix.id }}
           if-no-files-found: error
           retention-days: 5
 
@@ -85,11 +114,11 @@ jobs:
           - id: android
             runner: ubuntu-24.04
             publication: Android
-            test_task: ':lib:testAndroidHostTest'
+            test_tasks: ':lib:testAndroidHostTest :db:testAndroidHostTest'
           - id: jvm
             runner: ubuntu-24.04
             publication: Jvm
-            test_task: ':lib:jvmTest'
+            test_tasks: ':lib:jvmTest :db:jvmTest'
           - id: js
             runner: ubuntu-24.04
             publication: Js
@@ -99,18 +128,18 @@ jobs:
           - id: linux-x64
             runner: ubuntu-24.04
             publication: LinuxX64
-            test_task: ':lib:linuxX64Test'
+            test_tasks: ':lib:linuxX64Test :db:linuxX64Test'
           - id: linux-arm64
             runner: ubuntu-24.04
             publication: LinuxArm64
           - id: windows-x64
             runner: windows-2025
             publication: MingwX64
-            test_task: ':lib:mingwX64Test'
+            test_tasks: ':lib:mingwX64Test :db:mingwX64Test'
           - id: macos-arm64
             runner: macos-15
             publication: MacosArm64
-            test_task: ':lib:macosArm64Test'
+            test_tasks: ':lib:macosArm64Test :db:macosArm64Test'
           - id: ios-arm64
             runner: macos-15
             publication: IosArm64
@@ -128,18 +157,19 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - uses: android-actions/setup-android@v4
         if: matrix.id == 'android'
-      - name: Install Android SDK
+      - name: Install Android SDK & NDK
         if: matrix.id == 'android'
         shell: bash
         run: |
           sdk_platform="$(sed -n 's/^androidSdkPlatformVersion=//p' gradle.properties)"
           build_tools="$(sed -n 's/^androidBuildToolsVersion=//p' gradle.properties)"
-          sdkmanager "platforms;android-$sdk_platform" "build-tools;$build_tools"
-      - name: Install C compiler
-        if: matrix.id == 'jvm'
+          ndk_version="$(sed -n 's/^androidNdkVersion=//p' gradle.properties)"
+          sdkmanager "platforms;android-$sdk_platform" "build-tools;$build_tools" "ndk;$ndk_version"
+      - name: Install C compiler & SQLite runtime
+        if: matrix.id == 'jvm' || matrix.id == 'android' || matrix.id == 'linux-x64'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes build-essential
+          sudo apt-get install --yes build-essential libsqlite3-0
       - name: Verify Xcode
         if: startsWith(matrix.id, 'macos-') || startsWith(matrix.id, 'ios-')
         run: xcodebuild -version
@@ -148,6 +178,11 @@ jobs:
         with:
           pattern: kmpstorage-jvm-native-*-${{ needs.prepare.outputs.version }}
           path: build/jvm-native-shards
+      - uses: actions/download-artifact@v4
+        if: matrix.id == 'jvm'
+        with:
+          pattern: kmpstorage-db-jvm-native-*-${{ needs.prepare.outputs.version }}
+          path: build/db-jvm-native-shards
       - name: Assemble JVM bridge resources
         if: matrix.id == 'jvm'
         shell: bash
@@ -160,19 +195,26 @@ jobs:
             cp -a "build/jvm-native-shards/kmpstorage-jvm-native-$target-$RELEASE_VERSION/." "build/jvm-native/$target/"
           done
           echo "KMPSTORAGE_JVM_NATIVE_DIR=$GITHUB_WORKSPACE/build/jvm-native" >> "$GITHUB_ENV"
+          for target in linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64; do
+            mkdir -p "build/db-jvm-native/$target"
+            cp -a "build/db-jvm-native-shards/kmpstorage-db-jvm-native-$target-$RELEASE_VERSION/." "build/db-jvm-native/$target/"
+          done
+          echo "KMPSTORAGE_DB_JVM_NATIVE_DIR=$GITHUB_WORKSPACE/build/db-jvm-native" >> "$GITHUB_ENV"
       - name: Build Maven publication shard
         shell: bash
         env:
           ORG_GRADLE_PROJECT_VERSION_NAME: ${{ needs.prepare.outputs.version }}
           PUBLICATION: ${{ matrix.publication }}
-          TEST_TASK: ${{ matrix.test_task }}
+          TEST_TASKS: ${{ matrix.test_tasks }}
         run: |
           set -euo pipefail
           tasks=()
-          if [[ -n "$TEST_TASK" ]]; then
-            tasks+=("$TEST_TASK")
+          if [[ -n "$TEST_TASKS" ]]; then
+            # shellcheck disable=SC2206
+            tasks+=($TEST_TASKS)
           fi
           tasks+=(":lib:publish${PUBLICATION}PublicationToReleaseShardRepository")
+          tasks+=(":db:publish${PUBLICATION}PublicationToReleaseShardRepository")
           ./gradlew --no-daemon --stacktrace --no-configuration-cache "${tasks[@]}"
       - uses: actions/upload-artifact@v4
         with:
@@ -203,7 +245,10 @@ jobs:
       - name: Build root publication
         env:
           ORG_GRADLE_PROJECT_VERSION_NAME: ${{ needs.prepare.outputs.version }}
-        run: ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:publishKotlinMultiplatformPublicationToReleaseShardRepository
+        run: |
+          ./gradlew --no-daemon --stacktrace --no-configuration-cache \
+            :lib:publishKotlinMultiplatformPublicationToReleaseShardRepository \
+            :db:publishKotlinMultiplatformPublicationToReleaseShardRepository
       - uses: actions/upload-artifact@v4
         with:
           name: kmpstorage-repo-metadata-${{ needs.prepare.outputs.version }}

@@ -52,17 +52,18 @@ def validate_companions(pom: Path) -> None:
 
 
 def validate_targets(group_root: Path, version: str) -> None:
-    artifact = "lib"
+    artifacts = ("lib", "db")
     targets = (
         "android", "jvm", "js", "wasm-js", "linuxx64", "linuxarm64", "mingwx64",
         "macosarm64", "iosarm64", "iossimulatorarm64",
     )
-    for module in (artifact, *(f"{artifact}-{target}" for target in targets)):
-        pom = group_root / module / version / f"{module}-{version}.pom"
-        if not pom.is_file():
-            raise SystemExit(f"Missing publication: {module}")
-        if not pom.with_suffix(".module").is_file():
-            raise SystemExit(f"Missing Gradle module metadata: {module}")
+    for artifact in artifacts:
+        for module in (artifact, *(f"{artifact}-{target}" for target in targets)):
+            pom = group_root / module / version / f"{module}-{version}.pom"
+            if not pom.is_file():
+                raise SystemExit(f"Missing publication: {module}")
+            if not pom.with_suffix(".module").is_file():
+                raise SystemExit(f"Missing Gradle module metadata: {module}")
 
     for metadata in group_root.glob(f"*/{version}/*.module"):
         text = metadata.read_text()
@@ -76,17 +77,38 @@ def validate_targets(group_root: Path, version: str) -> None:
                 if not referenced.is_dir():
                     raise SystemExit(f"Missing target referenced by {metadata}: {referenced}")
 
-    native_files = (
+    lib_native_files = (
         "linux-x86_64/libkmpstorage_libsecret.so",
         "linux-aarch64/libkmpstorage_libsecret.so",
     )
-    jar = group_root / f"{artifact}-jvm" / version / f"{artifact}-jvm-{version}.jar"
-    with ZipFile(jar) as archive:
-        for native in native_files:
+    lib_jar = group_root / "lib-jvm" / version / f"lib-jvm-{version}.jar"
+    with ZipFile(lib_jar) as archive:
+        for native in lib_native_files:
             entry = f"native/{native}"
             if entry not in archive.namelist() or not archive.getinfo(entry).file_size:
-                raise SystemExit(f"Missing or empty JVM native bridge: {entry}")
-    print("Verified all 11 publications and 2 Linux JVM libsecret bridges")
+                raise SystemExit(f"Missing or empty JVM native bridge in lib-jvm: {entry}")
+
+    db_jvm_native_files = (
+        "linux-x86_64/libkmpstorage_sys_sqlite.so",
+        "linux-aarch64/libkmpstorage_sys_sqlite.so",
+        "macos-aarch64/libkmpstorage_sys_sqlite.dylib",
+        "windows-x86_64/kmpstorage_sys_sqlite.dll",
+    )
+    db_jar = group_root / "db-jvm" / version / f"db-jvm-{version}.jar"
+    with ZipFile(db_jar) as archive:
+        for native in db_jvm_native_files:
+            entry = f"native/{native}"
+            if entry not in archive.namelist() or not archive.getinfo(entry).file_size:
+                raise SystemExit(f"Missing or empty JVM native shim in db-jvm: {entry}")
+
+    db_aar = group_root / "db-android" / version / f"db-android-{version}.aar"
+    if not db_aar.is_file() or not db_aar.stat().st_size:
+        raise SystemExit(f"Missing or empty Android AAR in db-android: {db_aar.name}")
+
+    print(
+        "Verified all 22 publications (lib + db), 2 Linux libsecret bridges, "
+        "4 JVM SQLite shims, and Android AAR"
+    )
 
 
 def main() -> None:

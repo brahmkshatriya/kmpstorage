@@ -19,4 +19,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "kmpstorage"
-include(":lib")
+include(":lib", ":db")

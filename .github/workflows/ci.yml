@@ -28,10 +28,11 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes build-essential
+          sudo apt-get install --yes build-essential libsqlite3-0
           sdk_platform="$(sed -n 's/^androidSdkPlatformVersion=//p' gradle.properties)"
           build_tools="$(sed -n 's/^androidBuildToolsVersion=//p' gradle.properties)"
-          sdkmanager "platforms;android-$sdk_platform" "build-tools;$build_tools"
+          ndk_version="$(sed -n 's/^androidNdkVersion=//p' gradle.properties)"
+          sdkmanager "platforms;android-$sdk_platform" "build-tools;$build_tools" "ndk;$ndk_version"
       - name: Run tests and verify publications
         run: |
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
@@ -39,25 +40,37 @@ jobs:
             :lib:jvmTest \
             :lib:testAndroidHostTest \
             :lib:linuxX64Test \
+            :db:jvmTest \
+            :db:testAndroidHostTest \
+            :db:linuxX64Test \
             :lib:publishJvmPublicationToReleaseShardRepository \
             :lib:publishAndroidPublicationToReleaseShardRepository \
             :lib:publishJsPublicationToReleaseShardRepository \
             :lib:publishWasmJsPublicationToReleaseShardRepository \
             :lib:publishLinuxX64PublicationToReleaseShardRepository \
             :lib:publishLinuxArm64PublicationToReleaseShardRepository \
-            :lib:publishKotlinMultiplatformPublicationToReleaseShardRepository
+            :lib:publishKotlinMultiplatformPublicationToReleaseShardRepository \
+            :db:publishJvmPublicationToReleaseShardRepository \
+            :db:publishAndroidPublicationToReleaseShardRepository \
+            :db:publishJsPublicationToReleaseShardRepository \
+            :db:publishWasmJsPublicationToReleaseShardRepository \
+            :db:publishLinuxX64PublicationToReleaseShardRepository \
+            :db:publishLinuxArm64PublicationToReleaseShardRepository \
+            :db:publishKotlinMultiplatformPublicationToReleaseShardRepository
           python3 scripts/prepare-maven-central-bundle.py \
             --repository build/maven-release-shard --staging build/central-check --version 0.0.0-ci
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: linux-check-reports
-          path: lib/build/reports
+          path: |
+            lib/build/reports
+            db/build/reports
           if-no-files-found: ignore
           retention-days: 5
 
   linux-arm64-bridge:
-    name: Linux arm64 JVM libsecret bridge
+    name: Linux arm64 JVM native bridges
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -70,9 +83,9 @@ jobs:
       - name: Install C compiler
         run: |
           sudo apt-get update
-          sudo apt-get install --yes build-essential
-      - name: Compile Linux arm64 JNI bridge
-        run: ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:compileJvmLibsecretBridge
+          sudo apt-get install --yes build-essential libsqlite3-0
+      - name: Compile Linux arm64 JNI bridges
+        run: ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:compileJvmLibsecretBridge :db:compileJvmSysSqliteBridge
 
   windows:
     name: Windows x64
@@ -85,14 +98,23 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Run Windows native tests
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Expose MinGW tools
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$GITHUB_PATH"
+      - name: Run Windows native and JVM SQLite tests
         shell: bash
-        run: ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:mingwX64Test
+        run: ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:mingwX64Test :db:mingwX64Test :db:jvmTest
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: windows-check-reports
-          path: lib/build/reports
+          path: |
+            lib/build/reports
+            db/build/reports
           if-no-files-found: ignore
           retention-days: 5
 
@@ -114,11 +136,17 @@ jobs:
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
             :lib:macosArm64Test \
             :lib:compileKotlinIosArm64 \
-            :lib:compileKotlinIosSimulatorArm64
+            :lib:compileKotlinIosSimulatorArm64 \
+            :db:macosArm64Test \
+            :db:jvmTest \
+            :db:compileKotlinIosArm64 \
+            :db:compileKotlinIosSimulatorArm64
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: apple-check-reports
-          path: lib/build/reports
+          path: |
+            lib/build/reports
+            db/build/reports
           if-no-files-found: ignore
           retention-days: 5

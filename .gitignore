@@ -6,3 +6,4 @@ local.properties
 *.iml
 release/
 scripts/__pycache__/
+kotlin-js-store/

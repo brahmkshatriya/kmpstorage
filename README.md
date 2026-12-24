@@ -5,7 +5,7 @@
 
 One storage API for your Kotlin Multiplatform app across Android, iOS, macOS, Linux, Windows, JVM, JavaScript, and WasmJS.
 
-KmpStorage gives you platform-standard app directories, sandboxed file storage, reactive key-value preferences, and an encrypted secret vault — all suspend-friendly, thread-safe, and without requiring Compose.
+KmpStorage gives you platform-standard app directories, sandboxed file storage, reactive key-value preferences, an encrypted secret vault, and an optional zero-bundle structured database (`kmpstorage:db`) — all suspend-friendly, thread-safe, and without requiring Compose.
 
 ## Installation
 
@@ -14,6 +14,8 @@ Add `mavenCentral()` and `google()` to your dependency repositories, then add th
 ```kotlin
 commonMain.dependencies {
     implementation("dev.brahmkshatriya.kmpstorage:lib:<version>")
+    // Optional zero-bundle structured database (OS SQLite + browser IndexedDB):
+    implementation("dev.brahmkshatriya.kmpstorage:db:<version>")
 }
 ```
 
@@ -113,6 +115,47 @@ val portable = createDirectoryKmpStorage(
     rootDir = "/path/to/data",
 )
 ```
+
+### Zero-bundle structured database (`kmpstorage:db`)
+
+Add `dev.brahmkshatriya.kmpstorage:db:<version>` for a zero-bundle, coroutine-safe structured database across every target backed by each platform's built-in engine:
+
+- **Android:** built-in `android.database.sqlite.SQLiteDatabase` (zero bundled native `.so`)
+- **Apple / Linux / Windows / JVM:** OS `libsqlite3` / `winsqlite3.dll` (via a tiny JNI shim on JVM)
+- **Browser (`js` / `wasmJs`):** native `IndexedDB`
+- **Reactive `Flow` queries & atomic transactions:** typed schema & query DSL, composite primary keys, auto-increment IDs, indexes, post-commit table invalidation, and automatic in-memory fallback on `InMemoryKmpStorage` for tests.
+
+```kotlin
+import dev.brahmkshatriya.kmpstorage.db.KmpDbOrder
+import dev.brahmkshatriya.kmpstorage.db.openDatabase
+
+val db = storage.openDatabase("library") {
+    version = 1
+    table("tracks") {
+        text("id")
+        text("title")
+        integer("play_count")
+        primaryKey("id")
+        index("idx_tracks_title", "title")
+    }
+}
+
+db.write {
+    put("tracks") {
+        "id" to "t1"
+        "title" to "Acid Love"
+        "play_count" to 1L
+    }
+}
+
+db.observeQuery("tracks") {
+    orderBy("title", KmpDbOrder.Asc)
+}.collect { rows ->
+    println(rows.map { it.getString("id") to it.getString("title") })
+}
+```
+
+Standalone in-memory databases are available via `openInMemoryDatabase(...)`, and calling `openDatabase(...)` on `InMemoryKmpStorage` automatically opens an isolated in-memory database for tests.
 
 ### Unit testing
 

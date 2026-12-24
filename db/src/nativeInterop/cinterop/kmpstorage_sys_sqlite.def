@@ -1,0 +1,6 @@
+headers = kmpstorage_sys_sqlite.h
+headerFilter = kmpstorage_sys_sqlite.h
+package = dev.brahmkshatriya.kmpstorage.db.interop
+linkerOpts.linux = -ldl
+linkerOpts.osx = -lsqlite3
+linkerOpts.ios = -lsqlite3
